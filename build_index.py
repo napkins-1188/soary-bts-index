@@ -17,6 +17,8 @@ from zipfile import ZipFile
 BTS = "https://transtats.bts.gov/PREZIP/"
 ARCHIVE = "On_Time_Reporting_Carrier_On_Time_Performance_1987_present_"
 BUCKETS = 16
+FORECAST_BUCKETS = 64
+FORECAST_MONTHS = 3
 FIELDS = (
     "Origin", "Dest", "CRSDepTime", "DepTime", "ArrTime", "DepDelay",
     "ActualElapsedTime",
@@ -40,7 +42,7 @@ def published_months():
 
 
 def build_month(job):
-    (year, month), cache, output = job
+    (year, month), cache, output, include_forecast, forecast_only = job
     stem = f"{year}-{month:02d}"
     filename = f"{ARCHIVE}{year}_{month}.zip"
     archive = cache / f"bts-{stem}.zip"
@@ -55,6 +57,7 @@ def build_month(job):
         temporary.replace(archive)
 
     shards = defaultdict(list)
+    forecast = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
     published_days = set()
     with ZipFile(archive) as zipped:
         name, = [member for member in zipped.namelist() if member.lower().endswith(".csv")]
@@ -68,22 +71,71 @@ def build_month(job):
                     continue
                 carrier = row["Reporting_Airline"]
                 number = int(row["Flight_Number_Reporting_Airline"])
-                shards[day, number % BUCKETS].append(
-                    [carrier, number, *(row[field] for field in FIELDS)]
-                )
+                if not forecast_only:
+                    shards[day, number % BUCKETS].append(
+                        [carrier, number, *(row[field] for field in FIELDS)]
+                    )
+                if include_forecast:
+                    add_arrival(forecast, row, carrier, number)
 
     expected_days = {
         f"{stem}-{day:02d}" for day in range(1, calendar.monthrange(year, month)[1] + 1)
     }
-    if published_days != expected_days or not shards:
+    if published_days != expected_days or (not forecast_only and not shards):
         raise ValueError(f"Missing flight records in {filename}")
-    for day in sorted(expected_days):
+    for day in sorted(expected_days) if not forecast_only else ():
         directory = output / "v1" / day
         directory.mkdir(parents=True)
         for bucket in range(BUCKETS):
             data = json.dumps(shards[day, bucket], separators=(",", ":")).encode()
             (directory / f"{bucket}.json.gz").write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
-    print(f"Indexed {stem}: {sum(map(len, shards.values())):,} completed segments", flush=True)
+    print(f"Indexed {stem}: {sum(map(len, shards.values())):,} lookup rows, "
+          f"{len(forecast):,} forecast keys", flush=True)
+    return dict(forecast)
+
+
+def add_arrival(counts_by_flight, row, carrier, number):
+    # BTS ArrDelay is an integer difference expressed with a decimal suffix.
+    delay = row["ArrDelay"]
+    match = re.fullmatch(r"(-?\d+)(?:\.0+)?", delay)
+    if not match:
+        return
+    minutes = int(match[1])
+    origin, destination = row["Origin"], row["Dest"]
+    if not all(re.fullmatch(r"[A-Z]{3}", code) for code in (origin, destination)):
+        return
+    counts = counts_by_flight[f"{carrier}{number}|{origin}|{destination}"]
+    if minutes < 0:
+        counts[0] += 1
+    elif minutes < 15:
+        counts[1] += 1
+    else:
+        counts[2 if minutes < 30 else 3 if minutes < 60 else 4] += 1
+        counts[5] += minutes
+
+
+def write_forecast(output, months, samples):
+    totals = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
+    for month in samples:
+        for key, counts in month.items():
+            totals[key] = [left + right for left, right in zip(totals[key], counts)]
+    if not totals:
+        raise ValueError("Missing forecast measurements")
+    buckets = [dict() for _ in range(FORECAST_BUCKETS)]
+    for key, counts in sorted(totals.items()):
+        number = int(key.split("|", 1)[0][2:])
+        buckets[number % FORECAST_BUCKETS][key] = counts
+    first_year, first_month = months[0]
+    last_year, last_month = months[-1]
+    first = f"{first_year}-{first_month:02d}-01"
+    last = f"{last_year}-{last_month:02d}-{calendar.monthrange(last_year, last_month)[1]}"
+    folder = output / "forecast" / "v1"
+    folder.mkdir(parents=True)
+    for number, flights in enumerate(buckets):
+        data = json.dumps({"first": first, "last": last, "flights": flights},
+                          separators=(",", ":")).encode()
+        (folder / f"{number}.json.gz").write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
+    print(f"Forecast {first} through {last}: {len(totals):,} exact flight routes", flush=True)
 
 
 def main():
@@ -91,12 +143,22 @@ def main():
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--forecast-only", action="store_true")
     args = parser.parse_args()
     args.cache.mkdir(parents=True, exist_ok=True)
     args.output.mkdir(parents=True, exist_ok=False)
     months = published_months()
+    forecast_months = months[-FORECAST_MONTHS:]
+    indexed_months = forecast_months if args.forecast_only else months
+    jobs = [
+        (month, args.cache, args.output, month in forecast_months, args.forecast_only)
+        for month in indexed_months
+    ]
     with ProcessPoolExecutor(max_workers=args.workers) as workers:
-        list(workers.map(build_month, [(month, args.cache, args.output) for month in months]))
+        samples = list(workers.map(build_month, jobs))
+    write_forecast(args.output, forecast_months, samples)
+    if args.forecast_only:
+        return
     first_year, first_month = months[0]
     last_year, last_month = months[-1]
     (args.output / "coverage.json").write_text(json.dumps({

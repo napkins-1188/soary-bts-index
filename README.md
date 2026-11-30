@@ -13,3 +13,9 @@ day always includes all 16 files. See `coverage.json` for the published date ran
 
 GitHub Actions rebuilds the index monthly from the official BTS publication.
 To build locally, run `python3 build_index.py --cache /path/to/temp-input --output /path/to/new-output`.
+
+## Arrival forecast files
+
+`forecast/v1/{bucket}.json.gz` serves aggregate on-time statistics for the three latest published months. The bucket is the numeric flight number modulo 64. Each key is the operating carrier code plus flight number, origin, and destination (for example `WN2529|BWI|LAX`). Values count completed arrivals with signed BTS `ArrDelay` in five bands (early, 0–14, 15–29, 30–59, and 60+ minutes late), followed by total minutes among the 15+ minute arrivals. Cancellations, diversions, and missing delay observations are excluded. These files include public BTS records only.
+
+Use `--forecast-only` to generate just these files for local verification or a bundled fallback.
