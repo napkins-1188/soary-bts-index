@@ -122,19 +122,29 @@ def write_forecast(output, months, samples):
     if not totals:
         raise ValueError("Missing forecast measurements")
     buckets = [dict() for _ in range(FORECAST_BUCKETS)]
+    routes = defaultdict(lambda: [0, 0, 0, 0, 0, 0])
     for key, counts in sorted(totals.items()):
-        number = int(key.split("|", 1)[0][2:])
+        designator, origin, destination = key.split("|")
+        number = int(designator[2:])
         buckets[number % FORECAST_BUCKETS][key] = counts
+        route = f"{designator[:2]}|{origin}|{destination}"
+        routes[route] = [left + right for left, right in zip(routes[route], counts)]
+    route_buckets = [dict() for _ in range(FORECAST_BUCKETS)]
+    for key, counts in sorted(routes.items()):
+        bucket = sum(map(ord, key)) % FORECAST_BUCKETS
+        route_buckets[bucket][key] = counts
     first_year, first_month = months[0]
     last_year, last_month = months[-1]
     first = f"{first_year}-{first_month:02d}-01"
     last = f"{last_year}-{last_month:02d}-{calendar.monthrange(last_year, last_month)[1]}"
     folder = output / "forecast" / "v1"
     folder.mkdir(parents=True)
-    for number, flights in enumerate(buckets):
-        data = json.dumps({"first": first, "last": last, "flights": flights},
-                          separators=(",", ":")).encode()
-        (folder / f"{number}.json.gz").write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
+    for prefix, group in (("", buckets), ("route-", route_buckets)):
+        for number, flights in enumerate(group):
+            data = json.dumps({"first": first, "last": last, "flights": flights},
+                              separators=(",", ":")).encode()
+            file = folder / f"{prefix}{number}.json.gz"
+            file.write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
     print(f"Forecast {first} through {last}: {len(totals):,} exact flight routes", flush=True)
 
 
