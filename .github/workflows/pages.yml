@@ -21,6 +21,31 @@ jobs:
       - uses: actions/configure-pages@v5
       - name: Build public flight files
         run: python3 build_index.py --cache "$RUNNER_TEMP/bts-source" --output "$RUNNER_TEMP/bts-pages"
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bts-aircraft-incremental
+          key: bts-aircraft-v1-${{ github.run_id }}
+          restore-keys: bts-aircraft-v1-
+      - name: Add historical aircraft files
+        env:
+          BASELINE: https://github.com/napkins-1188/soary-bts-index/releases/download/aircraft-v1/aircraft-2015-01-to-2026-09.tar.gz
+        run: |
+          site="$RUNNER_TEMP/bts-pages"
+          incremental="$RUNNER_TEMP/bts-aircraft-incremental"
+          curl --fail --silent --show-error --location --retry 4 \
+            --output "$RUNNER_TEMP/aircraft-baseline.tar.gz" "$BASELINE"
+          tar -xzf "$RUNNER_TEMP/aircraft-baseline.tar.gz" -C "$site"
+          if [ -d "$incremental" ]; then
+            cp -a "$incremental/." "$site/aircraft/v1/"
+          fi
+          python3 build_aircraft_index.py --cache "$RUNNER_TEMP/bts-source" --output "$site"
+          mkdir -p "$incremental"
+          for path in "$site"/aircraft/v1/*; do
+            if [[ "${path##*/}" > 2026-09 ]]; then
+              cp -a "$path" "$incremental/"
+            fi
+          done
+          test "$(du -sb "$site" | cut -f1)" -lt 1000000000
       - uses: actions/upload-pages-artifact@v4
         with:
           path: ${{ runner.temp }}/bts-pages
